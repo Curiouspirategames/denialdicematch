@@ -1,0 +1,943 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Denial Match Game</title>
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@400;700;900&display=swap" rel="stylesheet" />
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    body { margin: 0; background: #0b0a16; font-family: sans-serif; }
+    @keyframes shakeDie {
+      0%   { transform: rotate(0deg)   scale(1); }
+      20%  { transform: rotate(-14deg) scale(0.88); }
+      45%  { transform: rotate(16deg)  scale(1.06); }
+      65%  { transform: rotate(-8deg)  scale(0.94); }
+      82%  { transform: rotate(5deg)   scale(1.02); }
+      100% { transform: rotate(0deg)   scale(1); }
+    }
+    @keyframes pulseGlow {
+      0%, 100% { box-shadow: 0 0 30px #a78bfa33; }
+      50%       { box-shadow: 0 0 60px #a78bfa77; }
+    }
+    @keyframes fadeUp {
+      from { opacity: 0; transform: translateY(14px); }
+      to   { opacity: 1; transform: translateY(0); }
+    }
+    @keyframes pulseAmber {
+      0%, 100% { box-shadow: 0 0 20px #f59e0b44; }
+      50%       { box-shadow: 0 0 40px #f59e0b88; }
+    }
+    @keyframes pulseGreen {
+      0%, 100% { box-shadow: 0 0 20px #22c55e44; }
+      50%       { box-shadow: 0 0 40px #22c55e88; }
+    }
+    .fade-up { animation: fadeUp 0.45s ease forwards; }
+    input:focus { border-color: #c9a84c !important; outline: none; }
+    ::-webkit-scrollbar { width: 4px; }
+    ::-webkit-scrollbar-track { background: #0b0a16; }
+    ::-webkit-scrollbar-thumb { background: #2d2b42; border-radius: 4px; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useState, useEffect } = React;
+
+    // ─── CONSTANTS ────────────────────────────────────────────────────────────────
+
+    const DIE_DEFAULTS = {
+      d4:      "Hours of Teasing",
+      d4curse: "Penalty Teasing",
+      d6:      "Edges",
+      d6curse: "Penalty Edges",
+      d10:     "Tasks",
+    };
+
+    const PUNISHMENT_CONFIGS = {
+      0: { label:"Level 0 — Base",      teasingDice:[4],     teasingBase:1, edgeDice:[6],   edgeBase:1, judgeDie:10, shortDesc:"d4 + d6 vs d10" },
+      1: { label:"Level 1 — Cursed",    teasingDice:[4,4],   teasingBase:1, edgeDice:[6],   edgeBase:1, judgeDie:10, shortDesc:"d4+d4 + d6 vs d10" },
+      2: { label:"Level 2 — Afflicted", teasingDice:[4],     teasingBase:1, edgeDice:[6,6], edgeBase:1, judgeDie:10, shortDesc:"d4 + d6+d6 vs d10" },
+      3: { label:"Level 3 — Condemned", teasingDice:[4,4,4], teasingBase:1, edgeDice:[6],   edgeBase:1, judgeDie:10, shortDesc:"d4+d4+d4 + d6 vs d10" },
+    };
+
+    const rollD = (sides) => Math.floor(Math.random() * sides) + 1;
+
+    // ─── SPECIAL MECHANICS ────────────────────────────────────────────────────────
+
+    // Build a flat array of { value, sides, source, index } for all dice in a roll.
+    // source: "teasing" | "edge" | "judge"
+    function buildAllDiceFlat(teasingRolls, teasingDice, edgeRolls, edgeDice, judgeRoll, judgeDie) {
+      const arr = [];
+      teasingDice.forEach((s, i) => arr.push({ value: teasingRolls[i], sides: s, source: "teasing", index: i }));
+      edgeDice.forEach((s, i)    => arr.push({ value: edgeRolls[i],    sides: s, source: "edge",    index: i }));
+      arr.push({ value: judgeRoll, sides: judgeDie, source: "judge", index: 0 });
+      return arr;
+    }
+
+    // NAT EXTREME: nat high (rolled max) or nat low (rolled 1)
+    // Triggers if 2+ dice hit an extreme. Penalty = sum of ALL dice values.
+    function checkNatExtremes(allDiceFlat) {
+      const extremes = allDiceFlat.filter(d => d.value === 1 || d.value === d.sides);
+      if (extremes.length >= 2) {
+        const penaltyEdges = allDiceFlat.reduce((s, d) => s + d.value, 0);
+        return { triggered: true, extremeCount: extremes.length, penaltyEdges, extremeDice: extremes };
+      }
+      return { triggered: false, extremeCount: extremes.length, extremeDice: extremes };
+    }
+
+    // CONSECUTIVE: finds longest run of directly sequential unique values.
+    // 3 in a row → reroll one die. 4+ in a row → remove one curse die (or reroll if Lv0).
+    function longestConsecutiveRun(allDiceFlat) {
+      const vals = [...new Set(allDiceFlat.map(d => d.value))].sort((a, b) => a - b);
+      if (vals.length < 2) return vals.length;
+      let best = 1, cur = 1;
+      for (let i = 1; i < vals.length; i++) {
+        cur = (vals[i] === vals[i - 1] + 1) ? cur + 1 : 1;
+        if (cur > best) best = cur;
+      }
+      return best;
+    }
+
+    function checkConsecutive(allDiceFlat) {
+      const run = longestConsecutiveRun(allDiceFlat);
+      if (run >= 4) return { triggered: true, reward: "curse_remove", run };
+      if (run === 3) return { triggered: true, reward: "reroll",       run };
+      return { triggered: false, run };
+    }
+
+    // ─── ROLL ─────────────────────────────────────────────────────────────────────
+
+    function computeResult(teasingRolls, edgeRolls, judgeRoll, config) {
+      const teasingTotal = teasingRolls.reduce((a, b) => a + b, 0);
+      const edgesTotal   = edgeRolls.reduce((a, b) => a + b, 0);
+      const actionSum    = teasingTotal + edgesTotal;
+      const diff         = actionSum - judgeRoll;
+      const isWin        = diff === 0;
+      const isNearMiss   = !isWin && Math.abs(diff) === 1;
+      const allDiceFlat  = buildAllDiceFlat(teasingRolls, config.teasingDice, edgeRolls, config.edgeDice, judgeRoll, config.judgeDie);
+      const natExtreme   = checkNatExtremes(allDiceFlat);
+      const consecutive  = checkConsecutive(allDiceFlat);
+      return { teasingRolls, edgeRolls, judgeRoll, teasingTotal, edgesTotal, actionSum, diff, isWin, isNearMiss, allDiceFlat, natExtreme, consecutive };
+    }
+
+    function rollAll(config) {
+      const teasingRolls = config.teasingDice.map(s => rollD(s));
+      const edgeRolls    = config.edgeDice.map(s => rollD(s));
+      const judgeRoll    = rollD(config.judgeDie);
+      return computeResult(teasingRolls, edgeRolls, judgeRoll, config);
+    }
+
+    // ─── SVG DICE ─────────────────────────────────────────────────────────────────
+
+    const DOT_POS = {
+      1: [[50,50]],
+      2: [[28,28],[72,72]],
+      3: [[28,28],[50,50],[72,72]],
+      4: [[28,28],[72,28],[28,72],[72,72]],
+      5: [[28,28],[72,28],[50,50],[28,72],[72,72]],
+      6: [[28,22],[72,22],[28,50],[72,50],[28,78],[72,78]],
+    };
+
+    function D6Face({ value, color="#60a5fa", size=52, glowing=false, highlight=false }) {
+      const dots = (typeof value === "number" && DOT_POS[value]) ? DOT_POS[value] : [];
+      const filter = highlight ? `drop-shadow(0 0 10px #f59e0b)` : glowing ? `drop-shadow(0 0 8px ${color})` : "none";
+      return (
+        <svg width={size} height={size} viewBox="0 0 100 100"
+          style={{ filter, transition:"filter 0.3s", flexShrink:0 }}>
+          <rect x="5" y="5" width="90" height="90" rx="16" fill="#1a1828"
+            stroke={highlight ? "#f59e0b" : color} strokeWidth={highlight ? 4 : 3}/>
+          {dots.length > 0
+            ? dots.map(([cx,cy], i) => <circle key={i} cx={cx} cy={cy} r="7.5" fill={highlight ? "#f59e0b" : color}/>)
+            : <text x="50" y="64" textAnchor="middle" fill={highlight ? "#f59e0b" : color} fontSize="38" fontWeight="bold" fontFamily="serif">?</text>
+          }
+        </svg>
+      );
+    }
+
+    function D4Face({ value, color="#c9a84c", size=52, glowing=false, highlight=false }) {
+      const display = (value !== null && value !== undefined) ? value : "?";
+      const filter  = highlight ? `drop-shadow(0 0 10px #f59e0b)` : glowing ? `drop-shadow(0 0 8px ${color})` : "none";
+      return (
+        <svg width={size} height={size} viewBox="0 0 100 100"
+          style={{ filter, transition:"filter 0.3s", flexShrink:0 }}>
+          <polygon points="50,5 95,92 5,92" fill="#1a1828"
+            stroke={highlight ? "#f59e0b" : color} strokeWidth={highlight ? 4 : 3} strokeLinejoin="round"/>
+          <text x="50" y="80" textAnchor="middle" fill={highlight ? "#f59e0b" : color} fontSize="30" fontWeight="bold" fontFamily="serif">{display}</text>
+        </svg>
+      );
+    }
+
+    function D10Face({ value, color="#f472b6", size=60, glowing=false, highlight=false }) {
+      const pts = Array.from({length:10}, (_, i) => {
+        const a = (i * 36 - 90) * Math.PI / 180;
+        const r = i % 2 === 0 ? 43 : 27;
+        return `${50 + r * Math.cos(a)},${50 + r * Math.sin(a)}`;
+      }).join(" ");
+      const display = (value !== null && value !== undefined) ? value : "?";
+      const filter  = highlight ? `drop-shadow(0 0 10px #f59e0b)` : glowing ? `drop-shadow(0 0 10px ${color})` : "none";
+      return (
+        <svg width={size} height={size} viewBox="0 0 100 100"
+          style={{ filter, transition:"filter 0.3s", flexShrink:0 }}>
+          <polygon points={pts} fill="#1a1828" stroke={highlight ? "#f59e0b" : color} strokeWidth={highlight ? 4 : 3}/>
+          <text x="50" y="58" textAnchor="middle" fill={highlight ? "#f59e0b" : color} fontSize="26" fontWeight="bold" fontFamily="serif">{display}</text>
+        </svg>
+      );
+    }
+
+    // ─── ANIMATED DIE ─────────────────────────────────────────────────────────────
+
+    function AnimatedDie({ type, value, color, glowing, highlight, delay=0, onClick, clickable }) {
+      const [show, setShow]       = useState(false);
+      const [shaking, setShaking] = useState(false);
+
+      useEffect(() => {
+        if (value === null) { setShow(false); return; }
+        setShaking(true); setShow(false);
+        const t = setTimeout(() => { setShaking(false); setShow(true); }, delay + 420);
+        return () => clearTimeout(t);
+      }, [value, delay]);
+
+      const displayValue = show ? value : null;
+      const baseStyle = shaking
+        ? { animation:"shakeDie 0.4s ease-in-out", opacity:0.35, display:"inline-block" }
+        : { display:"inline-block", cursor: clickable ? "pointer" : "default", transition:"transform 0.15s" };
+
+      return (
+        <div style={baseStyle} onClick={clickable ? onClick : undefined}
+          onMouseEnter={e => { if (clickable) e.currentTarget.style.transform = "scale(1.1)"; }}
+          onMouseLeave={e => { if (clickable) e.currentTarget.style.transform = "scale(1)"; }}>
+          {type === "d4"  ? <D4Face  value={displayValue} color={color} size={52} glowing={glowing && show} highlight={highlight && show}/> :
+           type === "d10" ? <D10Face value={displayValue} color={color} size={60} glowing={glowing && show} highlight={highlight && show}/> :
+                            <D6Face  value={displayValue} color={color} size={52} glowing={glowing && show} highlight={highlight && show}/>}
+        </div>
+      );
+    }
+
+    // ─── DICE ROW ─────────────────────────────────────────────────────────────────
+
+    function DiceRow({ groupLabel, slots, total, glowing, rerollMode, onReroll }) {
+      return (
+        <div style={{ display:"flex", flexDirection:"column", alignItems:"center", gap:6 }}>
+          <span style={{ color:"#8b8aa0", fontSize:10, letterSpacing:"0.12em", textTransform:"uppercase", textAlign:"center" }}>
+            {groupLabel}
+          </span>
+          <div style={{ display:"flex", gap:8, flexWrap:"wrap", justifyContent:"center" }}>
+            {slots.map((slot, i) => (
+              <div key={i} style={{ display:"flex", flexDirection:"column", alignItems:"center", gap:3 }}>
+                <AnimatedDie
+                  type={slot.type} value={slot.value} color={slot.color}
+                  glowing={glowing} highlight={slot.highlight}
+                  delay={slot.delay} clickable={rerollMode} onClick={() => onReroll && onReroll(slot)}
+                />
+                <span style={{ color: slot.highlight ? "#f59e0b" : slot.color, fontSize:9, opacity:0.75, maxWidth:56, textAlign:"center", lineHeight:1.2 }}>
+                  {slot.label}
+                </span>
+              </div>
+            ))}
+          </div>
+          {total !== null && total !== undefined && (
+            <span style={{ color:"#8b8aa0", fontFamily:"serif", fontSize:15, fontWeight:"bold" }}>= {total}</span>
+          )}
+        </div>
+      );
+    }
+
+    // ─── TASK GRID ────────────────────────────────────────────────────────────────
+
+    function TaskGrid({ rows }) {
+      return (
+        <div style={{ display:"grid", gridTemplateColumns:`repeat(${rows.length}, 1fr)`, gap:10 }}>
+          {rows.map((r, i) => (
+            <div key={i} style={{ textAlign:"center", background:"#0f0e1a", borderRadius:8, padding:"12px 6px" }}>
+              <div style={{ color:"#6b6a80", fontSize:10, marginBottom:4, lineHeight:1.3 }}>{r.label}</div>
+              <div style={{ color:r.color, fontFamily:"Georgia, serif", fontSize:26, fontWeight:700 }}>{r.value}</div>
+              {r.subtext && <div style={{ color:"#4a4860", fontSize:9, marginTop:2 }}>{r.subtext}</div>}
+            </div>
+          ))}
+        </div>
+      );
+    }
+
+    // ─── SPECIAL EVENT BANNERS ────────────────────────────────────────────────────
+
+    function NatExtremeBanner({ natExtreme, edgeName, penaltyUsed }) {
+      if (!natExtreme.triggered) return null;
+      return (
+        <div style={{
+          background:"linear-gradient(135deg, #1a0e00 0%, #2d1800 100%)",
+          border:"2px solid #f59e0b", borderRadius:14, padding:"16px 18px",
+          animation:"pulseAmber 2s ease-in-out infinite",
+        }}>
+          <div style={{ fontSize:11, letterSpacing:"0.2em", color:"#f59e0b", textTransform:"uppercase", marginBottom:6 }}>
+            ⚡ Nat Extreme × {natExtreme.extremeCount} ⚡
+          </div>
+          <div style={{ fontFamily:"Georgia, serif", fontSize:17, color:"#fde68a", fontWeight:700, marginBottom:6 }}>
+            The dice are screaming.
+          </div>
+          <div style={{ color:"#fbbf24", fontSize:12, lineHeight:1.6 }}>
+            {natExtreme.extremeCount} dice hit their natural high or low.
+            Before your next roll, complete <strong style={{ color:"#fde68a" }}>{natExtreme.penaltyEdges} {edgeName}</strong> as a penalty.
+            {penaltyUsed
+              ? <span style={{ color:"#4ade80", marginLeft:6 }}>✓ Penalty noted in summary.</span>
+              : null
+            }
+          </div>
+          <div style={{ color:"#92400e", fontSize:10, marginTop:8 }}>
+            This is on top of your regular session tasks.
+          </div>
+        </div>
+      );
+    }
+
+    function ConsecutiveBanner({ consecutive, level, onCurseRemove, onRerollMode, rerollDone, curseRemoved }) {
+      if (!consecutive.triggered) return null;
+      const isCurseRemove = consecutive.reward === "curse_remove";
+      const hasCurse      = level > 0;
+      // If 4+ consecutive but no curse dice, fall back to reroll
+      const effectiveReward = (isCurseRemove && !hasCurse) ? "reroll" : consecutive.reward;
+      const color = "#22c55e";
+
+      return (
+        <div style={{
+          background:"linear-gradient(135deg, #041a0a 0%, #0a2d12 100%)",
+          border:"2px solid #22c55e", borderRadius:14, padding:"16px 18px",
+          animation:"pulseGreen 2s ease-in-out infinite",
+        }}>
+          <div style={{ fontSize:11, letterSpacing:"0.2em", color:"#22c55e", textTransform:"uppercase", marginBottom:6 }}>
+            ✦ {consecutive.run} Consecutive ✦
+          </div>
+          <div style={{ fontFamily:"Georgia, serif", fontSize:17, color:"#86efac", fontWeight:700, marginBottom:6 }}>
+            {effectiveReward === "curse_remove"
+              ? "The dice grant mercy."
+              : "Fortune smiles on you."}
+          </div>
+          <div style={{ color:"#4ade80", fontSize:12, lineHeight:1.6, marginBottom:10 }}>
+            {effectiveReward === "curse_remove"
+              ? <>4 consecutive values rolled. You may <strong style={{color:"#86efac"}}>remove one curse die</strong> — your punishment level drops by 1.</>
+              : <>3 consecutive values rolled. You may <strong style={{color:"#86efac"}}>reroll one die</strong> of your choice. Tap a die above.</>
+            }
+            {isCurseRemove && !hasCurse && (
+              <div style={{ color:"#166534", fontSize:10, marginTop:4 }}>
+                (No curse dice at Level 0 — reward upgraded to a reroll instead.)
+              </div>
+            )}
+          </div>
+
+          {effectiveReward === "curse_remove" && !curseRemoved && (
+            <button onClick={onCurseRemove} style={{
+              background:"#14532d", border:"1.5px solid #22c55e", borderRadius:8,
+              color:"#4ade80", padding:"8px 16px", fontSize:12, fontWeight:700,
+              cursor:"pointer", fontFamily:"sans-serif",
+            }}>
+              Remove Curse Die (Lv {level} → Lv {level - 1})
+            </button>
+          )}
+          {effectiveReward === "curse_remove" && curseRemoved && (
+            <div style={{ color:"#4ade80", fontSize:12, fontWeight:700 }}>✓ Curse die removed — now Level {level}.</div>
+          )}
+          {effectiveReward === "reroll" && !rerollDone && (
+            <div style={{ color:"#86efac", fontSize:11 }}>
+              Tap any die above to reroll it. All results will update.
+            </div>
+          )}
+          {effectiveReward === "reroll" && rerollDone && (
+            <div style={{ color:"#4ade80", fontSize:12, fontWeight:700 }}>✓ Die rerolled.</div>
+          )}
+        </div>
+      );
+    }
+
+    // ─── RESULT BANNER ────────────────────────────────────────────────────────────
+
+    function ResultBanner({ result, names }) {
+      if (!result) return null;
+      const { isWin, isNearMiss, teasingTotal, edgesTotal, judgeRoll, actionSum, diff } = result;
+
+      const baseRows = [
+        { label: names.d4,  value: teasingTotal, color:"#c9a84c" },
+        { label: names.d6,  value: edgesTotal,   color:"#60a5fa" },
+        { label: names.d10, value: judgeRoll,    color:"#f472b6" },
+      ];
+
+      if (isWin) return (
+        <div style={{
+          background:"linear-gradient(135deg, #1a1133 0%, #2d1b69 100%)",
+          border:"2px solid #a78bfa", borderRadius:16, padding:"28px 20px",
+          boxShadow:"0 0 40px #a78bfa44", animation:"pulseGlow 2s ease-in-out infinite",
+        }}>
+          <div style={{ textAlign:"center", marginBottom:18 }}>
+            <div style={{ fontSize:11, letterSpacing:"0.25em", color:"#a78bfa", textTransform:"uppercase", marginBottom:8 }}>✦ Perfect Match ✦</div>
+            <div style={{ fontFamily:"Georgia, serif", fontSize:26, color:"#e8d5ff", fontWeight:700, lineHeight:1.2 }}>ORGASM UNLOCKED</div>
+            <div style={{ color:"#c4a8ff", fontSize:12, marginTop:6 }}>The dice have spoken. You are free.</div>
+          </div>
+          <TaskGrid rows={baseRows} />
+        </div>
+      );
+
+      if (isNearMiss) {
+        const doubledRows = [
+          { label: names.d4,  value: teasingTotal * 2, color:"#c9a84c", subtext:`was ${teasingTotal}` },
+          { label: names.d6,  value: edgesTotal * 2,   color:"#60a5fa", subtext:`was ${edgesTotal}` },
+          { label: names.d10, value: judgeRoll,         color:"#f472b6", subtext:"unchanged" },
+        ];
+        return (
+          <div style={{
+            background:"linear-gradient(135deg, #1c0a0a 0%, #2d0f0f 100%)",
+            border:"2px solid #c0392b", borderRadius:16, padding:"20px", boxShadow:"0 0 30px #c0392b33",
+          }}>
+            <div style={{ textAlign:"center", marginBottom:14 }}>
+              <div style={{ fontSize:11, letterSpacing:"0.2em", color:"#e74c3c", textTransform:"uppercase", marginBottom:6 }}>⚠ Near Miss — Double Trouble ⚠</div>
+              <div style={{ fontFamily:"Georgia, serif", fontSize:20, color:"#ff8a80", fontWeight:700 }}>So close. So cruel.</div>
+              <div style={{ color:"#e57373", fontSize:11, marginTop:4 }}>
+                Combined {actionSum} vs {judgeRoll} — {diff > 0 ? "+" : ""}{diff} off. All action tasks doubled.
+              </div>
+            </div>
+            <TaskGrid rows={doubledRows} />
+          </div>
+        );
+      }
+
+      return (
+        <div style={{ background:"#11101e", border:"1.5px solid #2d2b42", borderRadius:16, padding:"20px" }}>
+          <div style={{ textAlign:"center", marginBottom:14 }}>
+            <div style={{ fontFamily:"Georgia, serif", fontSize:20, color:"#c9a84c", fontWeight:700, marginBottom:4 }}>Denied Today</div>
+            <div style={{ color:"#6b6a80", fontSize:11 }}>
+              Combined {actionSum} vs {judgeRoll} — {diff > 0 ? "+" : ""}{diff} off the mark.
+            </div>
+          </div>
+          <TaskGrid rows={baseRows} />
+        </div>
+      );
+    }
+
+    // ─── ACTION NAME EDITOR ───────────────────────────────────────────────────────
+
+    function ActionNameEditor({ names, onChange, level, disabled }) {
+      const cfg = PUNISHMENT_CONFIGS[level];
+      const showD4Curse = cfg.teasingDice.length > cfg.teasingBase;
+      const showD6Curse = cfg.edgeDice.length > cfg.edgeBase;
+      const fields = [
+        { key:"d4",      label:"d4 — action" },
+        { key:"d4curse", label:"d4 curse — action", show: showD4Curse },
+        { key:"d6",      label:"d6 — action" },
+        { key:"d6curse", label:"d6 curse — action", show: showD6Curse },
+        { key:"d10",     label:"d10 — action" },
+      ].filter(f => f.show !== false);
+
+      return (
+        <div style={{ display:"flex", flexDirection:"column", gap:10 }}>
+          <div style={{ color:"#8b8aa0", fontSize:11, letterSpacing:"0.14em", textTransform:"uppercase" }}>Customise Action Names</div>
+          <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:8 }}>
+            {fields.map(({ key, label }) => (
+              <div key={key} style={{ display:"flex", flexDirection:"column", gap:4 }}>
+                <label style={{ color:"#6b6a80", fontSize:10, letterSpacing:"0.06em" }}>{label}</label>
+                <input type="text" value={names[key]} disabled={disabled}
+                  onChange={e => onChange({ ...names, [key]: e.target.value })}
+                  style={{
+                    background:"#13112a", border:"1.5px solid #2d2b42", borderRadius:6,
+                    padding:"7px 9px", color: disabled ? "#3d3b58" : "#c9a84c",
+                    fontSize:12, width:"100%", opacity: disabled ? 0.5 : 1,
+                    cursor: disabled ? "not-allowed" : "text", fontFamily:"sans-serif",
+                  }}
+                />
+              </div>
+            ))}
+          </div>
+          {(showD4Curse || showD6Curse) && (
+            <div style={{ color:"#4a4860", fontSize:10 }}>Curse dice labels appear at punishment levels that include them.</div>
+          )}
+        </div>
+      );
+    }
+
+    // ─── PUNISHMENT SELECTOR ──────────────────────────────────────────────────────
+
+    function PunishmentSelector({ level, onChange, disabled }) {
+      return (
+        <div style={{ display:"flex", flexDirection:"column", gap:10 }}>
+          <div style={{ color:"#8b8aa0", fontSize:11, letterSpacing:"0.14em", textTransform:"uppercase" }}>Punishment Level</div>
+          <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr 1fr 1fr", gap:8 }}>
+            {[0,1,2,3].map(l => {
+              const active = level === l;
+              return (
+                <button key={l} onClick={() => !disabled && onChange(l)} disabled={disabled}
+                  style={{
+                    border:`1.5px solid ${active ? "#c9a84c" : "#2d2b42"}`,
+                    background: active ? "#1e1c2e" : "transparent",
+                    color: active ? "#c9a84c" : "#6b6a80",
+                    borderRadius:8, padding:"10px 6px", cursor: disabled ? "not-allowed" : "pointer",
+                    transition:"all 0.2s", fontSize:11, fontWeight: active ? 700 : 400,
+                    opacity: disabled ? 0.6 : 1, fontFamily:"sans-serif",
+                  }}>
+                  <div style={{ fontSize:14, fontWeight:700, marginBottom:2 }}>Lv.{l}</div>
+                  <div style={{ fontSize:9, opacity:0.75, lineHeight:1.3 }}>{PUNISHMENT_CONFIGS[l].shortDesc}</div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      );
+    }
+
+    // ─── DISCORD SUMMARY ──────────────────────────────────────────────────────────
+
+    function buildDiscordSummary(result, level, names, natPenaltyEdges, consecutiveReward, consecutiveRun, curseRemoved) {
+      if (!result) return "";
+      const { teasingRolls, edgeRolls, judgeRoll, teasingTotal, edgesTotal, actionSum, isWin, isNearMiss, diff } = result;
+      const cfg  = PUNISHMENT_CONFIGS[level];
+      const date = new Date().toLocaleDateString("en-GB", { weekday:"long", day:"numeric", month:"long", year:"numeric" });
+
+      const d4n  = names.d4      || DIE_DEFAULTS.d4;
+      const d6n  = names.d6      || DIE_DEFAULTS.d6;
+      const d10n = names.d10     || DIE_DEFAULTS.d10;
+      const d4cn = names.d4curse || DIE_DEFAULTS.d4curse;
+      const d6cn = names.d6curse || DIE_DEFAULTS.d6curse;
+
+      const hasCurseD4 = cfg.teasingDice.length > cfg.teasingBase;
+      const hasCurseD6 = cfg.edgeDice.length > cfg.edgeBase;
+
+      const rollLines = [];
+      if (!hasCurseD4) {
+        rollLines.push(`- **${d4n} (d4):** ${teasingRolls[0]} = **${teasingTotal}**`);
+      } else {
+        rollLines.push(`- **${d4n} (d4):** ${teasingRolls[0]}`);
+        rollLines.push(`- **${d4cn} (d4 ×${teasingRolls.length - 1}):** [${teasingRolls.slice(1).join(", ")}]`);
+        rollLines.push(`- **Total:** **${teasingTotal}**`);
+      }
+      if (!hasCurseD6) {
+        rollLines.push(`- **${d6n} (d6):** ${edgeRolls[0]} = **${edgesTotal}**`);
+      } else {
+        rollLines.push(`- **${d6n} (d6):** ${edgeRolls[0]}`);
+        rollLines.push(`- **${d6cn} (d6 ×${edgeRolls.length - 1}):** [${edgeRolls.slice(1).join(", ")}]`);
+        rollLines.push(`- **Total:** **${edgesTotal}**`);
+      }
+
+      const lines = [
+        `## 🎲 Denial Match Game — ${date}`,
+        `**Punishment Level:** ${cfg.label} (${cfg.shortDesc})`,
+        ``,
+        `### Roll Results`,
+        ...rollLines,
+        `- **Combined total:** ${actionSum}`,
+        `- **${d10n} (d10):** 🎯 **${judgeRoll}**`,
+        ``,
+      ];
+
+      if (isWin) {
+        lines.push(`### ✨ MATCH — ORGASM UNLOCKED`);
+        lines.push(`The dice gods smile. Today's tasks:`);
+        lines.push(`- **${d4n}:** ${teasingTotal}`);
+        lines.push(`- **${d6n}:** ${edgesTotal}`);
+        lines.push(`- **${d10n}:** ${judgeRoll}`);
+      } else if (isNearMiss) {
+        lines.push(`### ⚠️ NEAR MISS — DOUBLE TROUBLE`);
+        lines.push(`Combined ${actionSum} vs ${judgeRoll} (${diff > 0 ? "+" : ""}${diff} off). All action tasks DOUBLED:`);
+        lines.push(`- **${d4n}:** ~~${teasingTotal}~~ → **${teasingTotal * 2}**`);
+        lines.push(`- **${d6n}:** ~~${edgesTotal}~~ → **${edgesTotal * 2}**`);
+        lines.push(`- **${d10n}:** **${judgeRoll}** (unchanged)`);
+      } else {
+        lines.push(`### 🔒 DENIED — No match today`);
+        lines.push(`Combined ${actionSum} vs ${judgeRoll} (${diff > 0 ? "+" : ""}${diff} off). Today's sentence:`);
+        lines.push(`- **${d4n}:** ${teasingTotal}`);
+        lines.push(`- **${d6n}:** ${edgesTotal}`);
+        lines.push(`- **${d10n}:** ${judgeRoll}`);
+      }
+
+      // Special events
+      if (natPenaltyEdges > 0) {
+        lines.push(``);
+        lines.push(`### ⚡ NAT EXTREME PENALTY`);
+        lines.push(`2+ dice hit their natural high or low. Before next roll: **${natPenaltyEdges} bonus ${d6n}** required (on top of today's tasks).`);
+      }
+
+      if (consecutiveRun >= 3) {
+        lines.push(``);
+        lines.push(`### ✦ ${consecutiveRun} CONSECUTIVE`);
+        if (consecutiveRun >= 4) {
+          if (curseRemoved) {
+            lines.push(`4 consecutive values rolled. Curse die removed — punishment level reduced.`);
+          } else {
+            lines.push(`4 consecutive values rolled. Player may remove one curse die (reduce punishment level by 1).`);
+          }
+        } else {
+          lines.push(`3 consecutive values rolled. Player may reroll one die of their choice.`);
+        }
+      }
+
+      return lines.join("\n");
+    }
+
+    // ─── COPY FALLBACK ────────────────────────────────────────────────────────────
+
+    function CopyFallback({ text, onClose }) {
+      return (
+        <div onClick={onClose} style={{
+          position:"fixed", inset:0, background:"rgba(0,0,0,0.82)", zIndex:100,
+          display:"flex", alignItems:"center", justifyContent:"center", padding:16,
+        }}>
+          <div onClick={e => e.stopPropagation()} style={{
+            background:"#13112a", border:"1.5px solid #2d2b42", borderRadius:14,
+            padding:20, width:"100%", maxWidth:480,
+          }}>
+            <div style={{ color:"#c9a84c", fontSize:13, fontWeight:700, marginBottom:10 }}>Select all and copy manually:</div>
+            <textarea readOnly value={text} autoFocus onFocus={e => e.target.select()}
+              style={{
+                width:"100%", height:220, background:"#0b0a16", border:"1px solid #2d2b42",
+                borderRadius:6, color:"#a0a0c0", fontFamily:"monospace", fontSize:11,
+                padding:10, resize:"none", outline:"none",
+              }}
+            />
+            <button onClick={onClose} style={{
+              marginTop:10, width:"100%", padding:"10px",
+              background:"#1e1c2e", border:"1px solid #2d2b42", borderRadius:8,
+              color:"#8b8aa0", fontSize:12, cursor:"pointer", fontFamily:"sans-serif",
+            }}>Close</button>
+          </div>
+        </div>
+      );
+    }
+
+    // ─── MAIN APP ─────────────────────────────────────────────────────────────────
+
+    function DenialMatchGame() {
+      const [level,        setLevel]        = useState(0);
+      const [result,       setResult]       = useState(null);
+      const [rolling,      setRolling]      = useState(false);
+      const [rolled,       setRolled]       = useState(false);
+      const [copied,       setCopied]       = useState(false);
+      const [fallbackText, setFallbackText] = useState(null);
+      const [names,        setNames]        = useState({ ...DIE_DEFAULTS });
+      // Reroll state: "idle" | "picking" | "done"
+      const [rerollState,  setRerollState]  = useState("idle");
+      // curse remove state
+      const [curseRemoved, setCurseRemoved] = useState(false);
+
+      const config = PUNISHMENT_CONFIGS[level];
+
+      const handleRoll = () => {
+        if (rolling || rolled) return;
+        setRolling(true);
+        setResult(null);
+        setRerollState("idle");
+        setCurseRemoved(false);
+        setTimeout(() => {
+          const r = rollAll(PUNISHMENT_CONFIGS[level]);
+          setResult(r);
+          setRolling(false);
+          setRolled(true);
+          // If consecutive reroll reward available, enter picking mode automatically
+          if (r.consecutive.triggered && r.consecutive.reward === "reroll") {
+            setRerollState("picking");
+          }
+          // If 4+ consecutive and level > 0, curse_remove — no auto action needed
+        }, 950);
+      };
+
+      const handleReset = () => {
+        setResult(null);
+        setRolled(false);
+        setRolling(false);
+        setCopied(false);
+        setFallbackText(null);
+        setRerollState("idle");
+        setCurseRemoved(false);
+      };
+
+      // Called when player taps a die to reroll it
+      const handleRerollDie = (slot) => {
+        if (rerollState !== "picking" || !result) return;
+        const cfg = PUNISHMENT_CONFIGS[level];
+        const newTeasingRolls = [...result.teasingRolls];
+        const newEdgeRolls    = [...result.edgeRolls];
+        let newJudgeRoll      = result.judgeRoll;
+
+        if (slot.source === "teasing") {
+          newTeasingRolls[slot.index] = rollD(cfg.teasingDice[slot.index]);
+        } else if (slot.source === "edge") {
+          newEdgeRolls[slot.index] = rollD(cfg.edgeDice[slot.index]);
+        } else {
+          newJudgeRoll = rollD(cfg.judgeDie);
+        }
+
+        // Re-evaluate everything with new rolls
+        const newResult = computeResult(newTeasingRolls, newEdgeRolls, newJudgeRoll, cfg);
+        setResult(newResult);
+        setRerollState("done");
+
+        // If the reroll itself triggers a new consecutive reward, surface it
+        // (reroll is consumed — we don't chain rewards)
+      };
+
+      const handleCurseRemove = () => {
+        if (level === 0) return;
+        setLevel(l => l - 1);
+        setCurseRemoved(true);
+      };
+
+      const handleCopy = async () => {
+        const natPenalty = result && result.natExtreme.triggered ? result.natExtreme.penaltyEdges : 0;
+        const conRun     = result ? result.consecutive.run : 0;
+        const text = buildDiscordSummary(result, level, names, natPenalty, result && result.consecutive.reward, conRun, curseRemoved);
+        let success = false;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          try { await navigator.clipboard.writeText(text); success = true; } catch (_) {}
+        }
+        if (!success) {
+          try {
+            const ta = document.createElement("textarea");
+            ta.value = text;
+            ta.setAttribute("readonly","");
+            ta.style.cssText = "position:fixed;top:-9999px;left:-9999px;opacity:0";
+            document.body.appendChild(ta);
+            ta.focus(); ta.select();
+            success = document.execCommand("copy");
+            document.body.removeChild(ta);
+          } catch (_) {}
+        }
+        if (success) {
+          setCopied(true);
+          setTimeout(() => setCopied(false), 3000);
+        } else {
+          const natPenalty2 = result && result.natExtreme.triggered ? result.natExtreme.penaltyEdges : 0;
+          setFallbackText(buildDiscordSummary(result, level, names, natPenalty2, result && result.consecutive.reward, conRun, curseRemoved));
+        }
+      };
+
+      const cfg = PUNISHMENT_CONFIGS[level];
+
+      // Whether reroll mode is active for die tapping
+      const rerollMode = rerollState === "picking";
+
+      // Highlight dice that are nat extremes (amber glow when relevant)
+      const extremeDiceKeys = result && result.natExtreme.triggered
+        ? new Set(result.natExtreme.extremeDice.map(d => `${d.source}-${d.index}`))
+        : new Set();
+
+      const teasingSlots = cfg.teasingDice.map((_, i) => ({
+        type: "d4", source: "teasing", index: i,
+        color: i < cfg.teasingBase ? "#c9a84c" : "#e8a020",
+        label: i < cfg.teasingBase ? names.d4 : names.d4curse,
+        value: result ? result.teasingRolls[i] : null,
+        delay: i * 180,
+        highlight: extremeDiceKeys.has(`teasing-${i}`),
+      }));
+
+      const edgeSlots = cfg.edgeDice.map((_, i) => ({
+        type: "d6", source: "edge", index: i,
+        color: i < cfg.edgeBase ? "#60a5fa" : "#a78bfa",
+        label: i < cfg.edgeBase ? names.d6 : names.d6curse,
+        value: result ? result.edgeRolls[i] : null,
+        delay: teasingSlots.length * 180 + i * 180,
+        highlight: extremeDiceKeys.has(`edge-${i}`),
+      }));
+
+      const judgeSlot = {
+        type: "d10", source: "judge", index: 0,
+        color: "#f472b6",
+        label: names.d10,
+        value: result ? result.judgeRoll : null,
+        delay: teasingSlots.length * 180 + edgeSlots.length * 180,
+        highlight: result && extremeDiceKeys.has("judge-0"),
+      };
+
+      const poolDesc = (() => {
+        const parts = [];
+        if (cfg.teasingDice.length === 1) parts.push(`1d4 ${names.d4}`);
+        else { parts.push(`1d4 ${names.d4}`); parts.push(`${cfg.teasingDice.length - 1}d4 ${names.d4curse}`); }
+        if (cfg.edgeDice.length === 1) parts.push(`1d6 ${names.d6}`);
+        else { parts.push(`1d6 ${names.d6}`); parts.push(`${cfg.edgeDice.length - 1}d6 ${names.d6curse}`); }
+        return parts.join(" + ") + "  vs  1d10 " + names.d10;
+      })();
+
+      const judgeDelay = teasingSlots.length * 180 + edgeSlots.length * 180;
+
+      return (
+        <div>
+          {fallbackText && <CopyFallback text={fallbackText} onClose={() => setFallbackText(null)} />}
+
+          <div style={{ minHeight:"100vh", background:"radial-gradient(ellipse at top, #13112a 0%, #0b0a16 65%)", color:"#e2e0f0", paddingBottom:60 }}>
+
+            {/* Header */}
+            <div style={{ textAlign:"center", padding:"36px 20px 24px" }}>
+              <div style={{ fontSize:10, letterSpacing:"0.3em", color:"#4a4860", textTransform:"uppercase", marginBottom:10 }}>
+                ✦ &nbsp; A ritual of discipline & denial &nbsp; ✦
+              </div>
+              <h1 style={{
+                fontFamily:"'Cinzel', Georgia, serif", fontSize:"clamp(24px, 5vw, 40px)",
+                fontWeight:900, margin:0,
+                background:"linear-gradient(135deg, #c9a84c 0%, #e8c96a 50%, #a07830 100%)",
+                WebkitBackgroundClip:"text", WebkitTextFillColor:"transparent",
+                letterSpacing:"0.04em", lineHeight:1.15,
+              }}>
+                Denial Match<br/>Game
+              </h1>
+              <div style={{ width:56, height:1.5, background:"linear-gradient(90deg,transparent,#c9a84c,transparent)", margin:"14px auto 0" }}/>
+            </div>
+
+            <div style={{ maxWidth:560, margin:"0 auto", padding:"0 14px" }}>
+
+              {/* Config card */}
+              <div style={{ background:"#0f0e1a", border:"1px solid #1e1c30", borderRadius:18, padding:"22px 18px", marginBottom:14 }}>
+                <ActionNameEditor names={names} onChange={setNames} level={level} disabled={rolled}/>
+                <div style={{ height:1, background:"#1e1c30", margin:"18px 0" }}/>
+                <PunishmentSelector level={level} onChange={setLevel} disabled={rolled}/>
+                <div style={{ color:"#4a4860", fontSize:11, marginTop:10, lineHeight:1.6 }}>{poolDesc}</div>
+              </div>
+
+              {/* Roll card */}
+              <div style={{ background:"#0f0e1a", border:"1px solid #1e1c30", borderRadius:18, padding:"22px 18px", marginBottom:14 }}>
+                <div style={{ color:"#8b8aa0", fontSize:11, letterSpacing:"0.14em", textTransform:"uppercase", marginBottom:18 }}>
+                  Your Roll
+                  {rerollMode && (
+                    <span style={{ color:"#22c55e", marginLeft:10, fontSize:10, fontFamily:"sans-serif", letterSpacing:"0.06em" }}>
+                      — tap a die to reroll it
+                    </span>
+                  )}
+                </div>
+
+                <div style={{ display:"flex", alignItems:"flex-start", justifyContent:"center", flexWrap:"wrap", gap:16, marginBottom:20 }}>
+                  <DiceRow
+                    groupLabel={cfg.teasingDice.length > 1 ? `${names.d4} + ${names.d4curse}` : names.d4}
+                    slots={teasingSlots} total={result ? result.teasingTotal : null}
+                    glowing={!!result} rerollMode={rerollMode} onReroll={handleRerollDie}
+                  />
+                  <div style={{ color:"#3d3b58", fontSize:22, fontWeight:200, paddingTop:30 }}>+</div>
+                  <DiceRow
+                    groupLabel={cfg.edgeDice.length > 1 ? `${names.d6} + ${names.d6curse}` : names.d6}
+                    slots={edgeSlots} total={result ? result.edgesTotal : null}
+                    glowing={!!result} rerollMode={rerollMode} onReroll={handleRerollDie}
+                  />
+                  <div style={{ display:"flex", flexDirection:"column", alignItems:"center", gap:4, paddingTop:24 }}>
+                    <div style={{ color:"#3d3b58", fontSize:9, letterSpacing:"0.1em" }}>VS</div>
+                    <div style={{ width:1, height:36, background:"#2d2b42" }}/>
+                  </div>
+                  {/* Judge die — separate so it can be tapped for reroll too */}
+                  <div style={{ display:"flex", flexDirection:"column", alignItems:"center", gap:6 }}>
+                    <span style={{ color:"#8b8aa0", fontSize:10, letterSpacing:"0.12em", textTransform:"uppercase" }}>{names.d10}</span>
+                    <AnimatedDie
+                      type="d10" value={result ? result.judgeRoll : null} color="#f472b6"
+                      glowing={!!result} highlight={judgeSlot.highlight}
+                      delay={judgeDelay} clickable={rerollMode}
+                      onClick={() => rerollMode && handleRerollDie(judgeSlot)}
+                    />
+                    {result && (
+                      <span style={{ color: judgeSlot.highlight ? "#f59e0b" : "#f472b6", fontFamily:"serif", fontSize:16, fontWeight:"bold" }}>
+                        = {result.judgeRoll}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {/* Sum pill */}
+                {result && (
+                  <div className="fade-up" style={{ textAlign:"center", marginBottom:20 }}>
+                    <div style={{
+                      display:"inline-flex", alignItems:"center", gap:12, background:"#13112a",
+                      border:`1px solid ${result.isWin ? "#a78bfa" : result.isNearMiss ? "#c0392b" : "#2d2b42"}`,
+                      borderRadius:10, padding:"9px 18px",
+                    }}>
+                      <span style={{ color:"#6b6a80", fontSize:11 }}>Combined</span>
+                      <span style={{
+                        fontFamily:"Georgia, serif", fontSize:22, fontWeight:700,
+                        color: result.isWin ? "#a78bfa" : result.isNearMiss ? "#e74c3c" : "#c9a84c",
+                      }}>{result.actionSum}</span>
+                      <span style={{ color:"#3d3b58", fontSize:13 }}>vs</span>
+                      <span style={{ fontFamily:"Georgia, serif", fontSize:22, fontWeight:700, color:"#f472b6" }}>{result.judgeRoll}</span>
+                    </div>
+                  </div>
+                )}
+
+                {/* Buttons */}
+                <div style={{ display:"flex", gap:10 }}>
+                  <button onClick={handleRoll} disabled={rolling || rolled}
+                    style={{
+                      flex:1, padding:"14px",
+                      background: rolling || rolled ? "#1a1828" : "linear-gradient(135deg, #7a5a0c 0%, #c9a84c 50%, #7a5a0c 100%)",
+                      color: rolling || rolled ? "#3d3b58" : "#0b0a16",
+                      border: rolling || rolled ? "1.5px solid #2d2b42" : "none",
+                      borderRadius:10, fontSize:14, fontWeight:700,
+                      fontFamily:"'Cinzel', Georgia, serif", letterSpacing:"0.08em",
+                      cursor: rolling || rolled ? "not-allowed" : "pointer", transition:"all 0.2s",
+                      boxShadow: rolling || rolled ? "none" : "0 4px 18px #c9a84c33",
+                    }}>
+                    {rolling ? "Rolling…" : rolled ? "Already Rolled" : "✦ Cast the Dice ✦"}
+                  </button>
+                  {rolled && (
+                    <button onClick={handleReset}
+                      onMouseEnter={e => e.currentTarget.style.borderColor="#4a4860"}
+                      onMouseLeave={e => e.currentTarget.style.borderColor="#2d2b42"}
+                      style={{
+                        padding:"14px 16px", background:"transparent", color:"#6b6a80",
+                        border:"1.5px solid #2d2b42", borderRadius:10, fontSize:12, fontWeight:600,
+                        fontFamily:"sans-serif", cursor:"pointer", transition:"border-color 0.2s",
+                      }}>
+                      Reset
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Result banner */}
+              {result && (
+                <div className="fade-up" style={{ marginBottom:12 }}>
+                  <ResultBanner result={result} names={names}/>
+                </div>
+              )}
+
+              {/* Nat extreme penalty */}
+              {result && result.natExtreme.triggered && (
+                <div className="fade-up" style={{ marginBottom:12 }}>
+                  <NatExtremeBanner natExtreme={result.natExtreme} edgeName={names.d6 || DIE_DEFAULTS.d6}/>
+                </div>
+              )}
+
+              {/* Consecutive reward */}
+              {result && result.consecutive.triggered && (
+                <div className="fade-up" style={{ marginBottom:12 }}>
+                  <ConsecutiveBanner
+                    consecutive={result.consecutive} level={level}
+                    onCurseRemove={handleCurseRemove} onRerollMode={() => setRerollState("picking")}
+                    rerollDone={rerollState === "done"} curseRemoved={curseRemoved}
+                  />
+                </div>
+              )}
+
+              {/* Discord copy */}
+              {result && (
+                <div className="fade-up">
+                  <button onClick={handleCopy}
+                    style={{
+                      width:"100%", padding:"13px",
+                      background: copied ? "#0f2010" : "#0f0e1a",
+                      color: copied ? "#4ade80" : "#8b8aa0",
+                      border:`1.5px solid ${copied ? "#22c55e" : "#2d2b42"}`,
+                      borderRadius:10, fontSize:13, fontWeight:600,
+                      fontFamily:"sans-serif", cursor:"pointer", transition:"all 0.3s",
+                      letterSpacing:"0.04em",
+                    }}>
+                    {copied ? "✓ Copied to clipboard!" : "Copy Discord Summary"}
+                  </button>
+                </div>
+              )}
+
+              <div style={{ textAlign:"center", marginTop:28, color:"#2a2840", fontSize:10, letterSpacing:"0.1em" }}>
+                ONE ROLL PER DAY &nbsp;·&nbsp; OBEY THE DICE &nbsp;·&nbsp; DENIAL IS THE GAME
+              </div>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    const root = ReactDOM.createRoot(document.getElementById("root"));
+    root.render(<DenialMatchGame />);
+  </script>
+</body>
+</html>
